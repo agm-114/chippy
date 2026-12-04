@@ -13,7 +13,9 @@ internal class ProfilerPanel(ViewerState state)
         ("ImGui submit", 0xffd485ee), ("Present", 0xff8ed8ff), ("Pacing sleep", 0xffbbb5a6)
     ];
     private enum Mark { Tick, TickTarget, Prepare, Publish, Acquire, Ui, UiWait, Frame, FrameTarget, Submit, Present, Sleep, Count }
+    private readonly record struct TickBar(Event First, Event Last, float Left, float Right, int Count, double CpuMs, bool Dense);
     private readonly List<Event> events = [];
+    private readonly List<TickBar> ticks = [];
     private float windowMs = 200;
     private double cursor;
     private double targetTicks;
@@ -42,7 +44,7 @@ internal class ProfilerPanel(ViewerState state)
                 simulation.MinimumTickMilliseconds = minimum;
             if (ImGui.IsItemHovered()) ImGui.SetTooltip("Synthetic CPU load. 0 disables it."u8);
             ImGui.SetNextItemWidth(126);
-            ImGui.SliderFloat("History"u8, ref windowMs, 10, 1000, "%.0f ms"u8, ImGuiSliderFlags.Logarithmic);
+            ImGui.SliderFloat("History"u8, ref windowMs, 0.01f, 1000, "%.3f ms"u8, ImGuiSliderFlags.Logarithmic);
             ImGui.SameLine();
             if (ImGui.Button(frozen ? "Resume history"u8 : "Freeze history"u8)) frozen = !frozen;
 
@@ -80,6 +82,7 @@ internal class ProfilerPanel(ViewerState state)
         var hoverLane = ImGui.IsItemHovered() && mouse.X >= left && mouse.Y < origin.Y + lanesHeight
             ? (int)((mouse.Y - origin.Y) / rowHeight) : -1;
         Event? hovered = null;
+        TickBar? hoveredTicks = null;
         var hoverDistance = float.PositiveInfinity;
         var draw = ImGui.GetWindowDrawList();
         var text = ImGui.GetColorU32(ImGuiCol.Text);
@@ -110,6 +113,7 @@ internal class ProfilerPanel(ViewerState state)
         var sleepPeak = 0.0;
         Span<int> lastPixel = stackalloc int[(int)Mark.Count];
         lastPixel.Fill(-1);
+        ticks.Clear();
         foreach (var entry in events)
         {
             var length = entry.DurationMs ?? 0;
@@ -142,8 +146,18 @@ internal class ProfilerPanel(ViewerState state)
             var x = left + (float)((Math.Max(from, entry.StartMs) - from) / duration) * plotWidth;
             var xEnd = Math.Min(right, left + (float)((end - from) / duration) * plotWidth);
             var center = origin.Y + lane * rowHeight + rowHeight / 2;
+            if (mark == Mark.Tick)
+            {
+                var dense = xEnd - x < 3;
+                // Merge only ticks too small and close to distinguish at this zoom.
+                if (dense && ticks.Count > 0 && ticks[^1] is { Dense: true } previous && x <= previous.Right + 1)
+                    ticks[^1] = previous with { Last = entry, Right = Math.Max(previous.Right, xEnd), Count = previous.Count + 1,
+                        CpuMs = previous.CpuMs + length };
+                else ticks.Add(new(entry, entry, x, xEnd, 1, length, dense));
+                continue;
+            }
             var target = mark is Mark.TickTarget or Mark.FrameTarget;
-            var thin = xEnd - x < (mark == Mark.Tick ? 2 : 1);
+            var thin = xEnd - x < 1;
             var color = Lanes[lane].Color;
             var halfHeight = 4f;
             if (target)
@@ -154,14 +168,12 @@ internal class ProfilerPanel(ViewerState state)
             }
             else if (mark == Mark.UiWait) { center -= 7; halfHeight = 1; }
             else if (mark == Mark.Acquire) { center += 6; halfHeight = 2; }
-            else if (mark == Mark.Tick && thin) { center += 1; halfHeight = 5; }
 
             var pixel = (int)MathF.Floor(x - left);
             if (thin)
             {
-                var markerWidth = mark == Mark.Tick ? 2 : 1;
-                x = Math.Clamp(MathF.Floor(x), left, right - markerWidth);
-                xEnd = x + markerWidth;
+                x = Math.Clamp(MathF.Floor(x), left, right - 1);
+                xEnd = x + 1;
             }
             if (!thin || lastPixel[(int)mark] != pixel)
             {
@@ -174,21 +186,52 @@ internal class ProfilerPanel(ViewerState state)
             hoverDistance = distance;
             hovered = entry;
         }
-        draw.AddText(new float2(left, origin.Y + lanesHeight + 2), text, $"−{duration:0.#} ms");
+        var tickCenter = origin.Y + rowHeight / 2;
+        var grouped = 0;
+        for (var i = 0; i < ticks.Count; i++)
+        {
+            var bar = ticks[i];
+            if (bar.Count > 1) grouped++;
+            var x = Math.Clamp(bar.Left, left, right - 2);
+            var xEnd = Math.Clamp(Math.Max(x + 2, bar.Right), left, right);
+            var color = ((bar.First.Tick ?? i) & 1) == 0 ? Lanes[0].Color : 0xffc68750;
+            draw.AddRectFilled(new float2(x, tickCenter - 6), new float2(xEnd, tickCenter + 6), color);
+            draw.AddLine(new float2(x, tickCenter - 6), new float2(x, tickCenter + 6), 0xff302820);
+            var label = bar.Count > 1 ? $"{bar.Count:N0} ticks" : $"#{bar.First.Tick}";
+            if (bar.Count > 1 && ImGui.CalcTextSize(label).X + 6 > xEnd - x) label = $"x{bar.Count:N0}";
+            var labelSize = ImGui.CalcTextSize(label);
+            if (labelSize.X + 6 <= xEnd - x)
+                draw.AddText(new float2(x + 3, tickCenter - labelSize.Y / 2), 0xff191919, label);
+            if (hoverLane != 0 || mouse.X < x - 2 || mouse.X > xEnd + 2 || Math.Abs(mouse.Y - tickCenter) > 6) continue;
+            var distance = Math.Max(0, Math.Max(x - mouse.X, mouse.X - xEnd)) + Math.Abs(mouse.Y - tickCenter);
+            if (distance >= hoverDistance) continue;
+            hoverDistance = distance;
+            hovered = bar.First;
+            hoveredTicks = bar;
+        }
+        draw.AddText(new float2(left, origin.Y + lanesHeight + 2), text, $"-{duration:0.###} ms");
         draw.AddText(new float2(right - 39, origin.Y + lanesHeight + 2), text, "0 ms"u8);
         if (hovered is { } item)
         {
             draw.AddLine(new float2(mouse.X, origin.Y), new float2(mouse.X, origin.Y + lanesHeight), text);
-            var info = item.Tick is { } tick ? $" · tick {tick:N0}" : "";
-            if (item.Snapshot is { } snapshot) info += $" · snapshot {snapshot:N0}";
-            if (item.DurationMs is { } milliseconds)
-                info += milliseconds < 0.1 ? $" · {milliseconds * 1000:0.#} µs" : $" · {milliseconds:0.###} ms";
-            if (item.Detail is { } detail) info += $" · {detail}";
-            ImGui.SetTooltip($"{item.Kind}{info}");
+            if (hoveredTicks is { Count: > 1 } batch)
+                ImGui.SetTooltip($"{batch.Count:N0} ticks · #{batch.First.Tick:N0} to #{batch.Last.Tick:N0}\n"
+                    + $"CPU {batch.CpuMs:0.###} ms · avg {batch.CpuMs * 1000 / batch.Count:0.###} us");
+            else
+            {
+                var info = item.Tick is { } tick ? $" · tick {tick:N0}" : "";
+                if (item.Snapshot is { } snapshot) info += $" · snapshot {snapshot:N0}";
+                if (item.DurationMs is { } milliseconds)
+                    info += milliseconds < 0.1 ? $" · {milliseconds * 1000:0.#} µs" : $" · {milliseconds:0.###} ms";
+                if (item.Detail is { } detail) info += $" · {detail}";
+                ImGui.SetTooltip($"{item.Kind}{info}".Replace("%", "%%"));
+            }
         }
         var actual = tickCount * 1000 / duration;
         var fps = frameCount * 1000 / duration;
         var frameTarget = targetFrames is { } targetFps ? $"{fps:0.#} / {targetFps} FPS" : $"{fps:0.#} FPS (VSync)";
+        var groups = grouped > 0 ? $" · {grouped:N0} grouped {(grouped == 1 ? "burst" : "bursts")}" : "";
+        ImGui.Text($"{ticks.Sum(bar => bar.Count):N0} ticks in view{groups}");
         ImGui.TextWrapped($"Ticks {actual:N0} / {targetTicks:N0} Hz   ·   Frames {frameTarget}");
         var tickAverage = tickCount > 0 ? tickTotal / tickCount : 0;
         var tickBudget = targetTicks > 0 ? $" / {1000 / targetTicks:0.###} ms budget" : "";
